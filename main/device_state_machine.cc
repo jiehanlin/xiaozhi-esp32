@@ -85,17 +85,22 @@ bool DeviceStateMachine::IsValidTransition(DeviceState from, DeviceState to) con
                    to == kDeviceStateListening;
 
         case kDeviceStateListening:
-            // Can go to speaking or idle
+            // Can go to speaking, idle, or notifying (incoming reminder interrupts listening)
             return to == kDeviceStateSpeaking ||
-                   to == kDeviceStateIdle;
+                   to == kDeviceStateIdle ||
+                   to == kDeviceStateNotifying;
 
         case kDeviceStateSpeaking:
-            // Can go to listening or idle
+            // Can go to listening, idle, or notifying (incoming reminder interrupts TTS)
             return to == kDeviceStateListening ||
-                   to == kDeviceStateIdle;
+                   to == kDeviceStateIdle ||
+                   to == kDeviceStateNotifying;
 
         case kDeviceStateNotifying:
-            return to == kDeviceStateIdle;
+            // 播报结束后服务端可能立刻下发 tts:start 重放被中断的回答。
+            return to == kDeviceStateIdle ||
+                   to == kDeviceStateListening ||
+                   to == kDeviceStateSpeaking;
 
         case kDeviceStateFatalError:
             // Cannot transition out of fatal error

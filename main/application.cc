@@ -651,10 +651,30 @@ void Application::InitializeProtocol() {
                 }
             }
 
+            NotifyInterruptInfo interrupt;
+            auto notification_id = cJSON_GetObjectItem(root, "notification_id");
+            if (cJSON_IsString(notification_id)) {
+                interrupt.notification_id = notification_id->valuestring;
+            }
+            auto interrupt_json = cJSON_GetObjectItem(root, "interrupt");
+            if (cJSON_IsObject(interrupt_json)) {
+                auto resume = cJSON_GetObjectItem(interrupt_json, "resume");
+                if (cJSON_IsString(resume)) {
+                    interrupt.resume = resume->valuestring;
+                }
+                interrupt.tts_replay = cJSON_IsTrue(cJSON_GetObjectItem(interrupt_json, "tts_replay"));
+            }
+
             Schedule([this, url = std::string(audio_url->valuestring),
-                      subtitles = std::move(subtitles)]() mutable {
-                StartNotification(std::move(url), std::move(subtitles));
+                      subtitles = std::move(subtitles), interrupt = std::move(interrupt)]() mutable {
+                StartNotification(std::move(url), std::move(subtitles), std::move(interrupt));
             });
+        } else if (strcmp(type->valuestring, "resume") == 0) {
+            auto action = cJSON_GetObjectItem(root, "action");
+            if (cJSON_IsString(action)) {
+                std::string value = action->valuestring;
+                Schedule([this, action = std::move(value)]() { HandleServerResume(action); });
+            }
         } else if (strcmp(type->valuestring, "tts") == 0) {
             auto state = cJSON_GetObjectItem(root, "state");
             if (!cJSON_IsString(state)) {
@@ -944,6 +964,11 @@ void Application::HandleWakeWordDetectedEvent() {
     if (state == kDeviceStateIdle) {
         BeginWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateNotifying) {
+        if (!active_notify_.notification_id.empty() && protocol_) {
+            protocol_->SendNotifyEnd(active_notify_.notification_id, "cancelled");
+        }
+        active_notify_ = {};
+        resume_listening_after_notify_ = false;
         StopNotification();
         BeginWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
@@ -1216,9 +1241,41 @@ void Application::ConfigureWakeWordForListening() {
 #endif
 }
 
-void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
-    if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
-        ESP_LOGW(TAG, "Ignoring notify message while device is busy");
+void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles,
+                                    NotifyInterruptInfo interrupt) {
+    active_notify_ = std::move(interrupt);
+    waiting_for_server_resume_ = false;
+    // 任何未能进入播报的路径都要上报结果，否则服务端会一直等待 notify:end。
+    auto report_not_started = [this]() {
+        if (!active_notify_.notification_id.empty() && protocol_) {
+            protocol_->SendNotifyEnd(active_notify_.notification_id, "failed");
+        }
+        active_notify_ = {};
+        resume_listening_after_notify_ = false;
+    };
+    if (notify_player_.IsBusy()) {
+        ESP_LOGW(TAG, "Ignoring notify message: another notification is playing");
+        report_not_started();
+        return;
+    }
+
+    // 主动提醒不应被持续监听/说话吞掉：到点时先打断当前活动再播放。
+    // 状态机已允许 Listening/Speaking -> Notifying；Connecting/Activating 等尚未
+    // 建立可用音频通道的状态仍跳过，避免打断联网/激活流程。
+    auto state = GetDeviceState();
+    resume_listening_after_notify_ = false;
+    if (state == kDeviceStateSpeaking) {
+        ESP_LOGI(TAG, "Notify interrupts speaking");
+        resume_listening_after_notify_ = listening_mode_ != kListeningModeManualStop;
+        AbortSpeaking(kAbortReasonNone);
+    } else if (state == kDeviceStateListening) {
+        ESP_LOGI(TAG, "Notify interrupts listening");
+        resume_listening_after_notify_ = listening_mode_ != kListeningModeManualStop;
+        // 不发送 stop listening：auto 模式下会触发服务端结束语音段并生成一条多余应答，
+        // 与提醒播报冲突。下面关闭本地语音处理并清空发送队列即可，麦克风音频不再上行。
+    } else if (state != kDeviceStateIdle) {
+        ESP_LOGW(TAG, "Ignoring notify message in state %s", DeviceStateMachine::GetStateName(state));
+        report_not_started();
         return;
     }
 
@@ -1233,6 +1290,7 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
 
     if (!SetDeviceState(kDeviceStateNotifying)) {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        report_not_started();
         return;
     }
 
@@ -1258,6 +1316,7 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
 
     if (!started) {
         ESP_LOGE(TAG, "Failed to start notification playback");
+        report_not_started();
         StopNotification();
     }
 }
@@ -1279,7 +1338,38 @@ void Application::HandleNotificationFinished(uint32_t playback_id, bool success)
     }
     ESP_LOGI(TAG, "Notification playback %lu %s", static_cast<unsigned long>(playback_id),
              success ? "completed" : "failed");
+
+    auto interrupt = std::move(active_notify_);
+    active_notify_ = {};
+    bool should_resume = resume_listening_after_notify_ && interrupt.resume != "none";
+    resume_listening_after_notify_ = false;
     StopNotification();
+
+    // 上报播报结果：服务端据此恢复上行/下行流，必要时重放被中断的 TTS。
+    if (!interrupt.notification_id.empty() && protocol_) {
+        protocol_->SendNotifyEnd(interrupt.notification_id, success ? "completed" : "failed");
+    }
+
+    // 本地先恢复到监听，避免等待服务端时卡在 Idle；服务端如需重放 TTS 会下发
+    // tts:start，由 tts 处理器把 Listening 切回 Speaking。
+    if (should_resume) {
+        ESP_LOGI(TAG, "Resuming listening after notification");
+        SetListeningMode(GetDefaultListeningMode());
+    }
+}
+
+void Application::HandleServerResume(const std::string& action) {
+    if (GetDeviceState() != kDeviceStateIdle) {
+        // tts:start 可能已把状态切到 Speaking，此时不再改动。
+        return;
+    }
+    if (action == "listen") {
+        waiting_for_server_resume_ = false;
+        ESP_LOGI(TAG, "Resuming listening per server directive");
+        SetListeningMode(GetDefaultListeningMode());
+    } else if (action == "speaking") {
+        waiting_for_server_resume_ = true;  // 等待服务端 tts:start 重放
+    }
 }
 
 void Application::Schedule(std::function<void()>&& callback) {

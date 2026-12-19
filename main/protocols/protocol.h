@@ -71,6 +71,8 @@ public:
     virtual void SendStopListening();
     virtual void SendAbortSpeaking(AbortReason reason);
     virtual void SendMcpMessage(const std::string& message);
+    // 通知播报结束上报，供服务端恢复被打断的对话流。
+    void SendNotifyEnd(const std::string& notification_id, const std::string& result);
 
 protected:
     std::function<void(const cJSON* root)> on_incoming_json_;

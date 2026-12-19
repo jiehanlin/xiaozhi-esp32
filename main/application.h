@@ -146,6 +146,18 @@ private:
     AudioService audio_service_;
     NotifyPlayer notify_player_;
     uint32_t notification_playback_id_ = 0;
+    // 提醒打断监听/说话后，播报结束需恢复自动监听（auto/realtime 模式）。
+    bool resume_listening_after_notify_ = false;
+
+    // 服务端下发的通知打断/恢复策略，播报结束时原样上报通知 ID。
+    struct NotifyInterruptInfo {
+        std::string notification_id;
+        std::string resume = "listening";  // listening / speaking / none
+        bool tts_replay = false;
+    };
+    NotifyInterruptInfo active_notify_;
+    bool waiting_for_server_resume_ = false;
+
     std::unique_ptr<Ota> ota_;
 
     std::function<void(const std::string&)> mcp_broadcast_callback_;
@@ -177,9 +189,11 @@ private:
     void ConfigureWakeWordForListening();
     void ShowStartupWakeWordHint();
     void HideStartupWakeWordHint();
-    void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
+    void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles,
+                           NotifyInterruptInfo interrupt);
     void StopNotification();
     void HandleNotificationFinished(uint32_t playback_id, bool success);
+    void HandleServerResume(const std::string& action);
 
     // Activation task (runs in background)
     void ActivationTask();
